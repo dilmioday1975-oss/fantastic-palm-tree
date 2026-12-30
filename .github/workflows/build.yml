@@ -275,41 +275,217 @@ jobs:
               print("::warning::Loading screen was not found")
           PY
 
-      - name: Rebuild APK
+      # ---------------------------------------------------------------
+      # New: report the app structure so the player chooser can be tuned
+      # ---------------------------------------------------------------
+      - name: Inspect app for the chooser
         run: |
-          mkdir -p dist
-          java -jar apktool.jar b decoded -o dist/unsigned.apk
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import xml.etree.ElementTree as ET
 
-      - name: Align and sign
+          A = "{http://schemas.android.com/apk/res/android}"
+          root = ET.parse("decoded/AndroidManifest.xml").getroot()
+          print("PACKAGE:", root.get("package"))
+
+          print("=== ACTIVITIES ===")
+          for act in root.iter("activity"):
+              name = act.get(A + "name") or ""
+              tags = []
+              for flt in act.findall("intent-filter"):
+                  for a in flt.findall("action"):
+                      tags.append((a.get(A + "name") or "").split(".")[-1])
+                  for d in flt.findall("data"):
+                      tags.append("data:" + (d.get(A + "mimeType") or d.get(A + "scheme") or "?"))
+              print(name, "|", ",".join(tags))
+
+          print("=== SMALI ROOTS ===")
+          for r in sorted(pathlib.Path("decoded").glob("smali*")):
+              print(r.name, sum(1 for _ in r.rglob("*.smali")))
+
+          print("=== CANDIDATE FILES ===")
+          keys = ("player", "play", "video", "watch", "ostora", "t4w")
+          for r in sorted(pathlib.Path("decoded").glob("smali*")):
+              for f in r.rglob("*.smali"):
+                  if any(k in str(f).lower() for k in keys):
+                      text = f.read_text(encoding="utf-8", errors="ignore")
+                      print("FILE:", f)
+                      print("  onCreate:", bool(re.search(r"onCreate\(Landroid/os/Bundle;\)V", text)),
+                            "onNewIntent:", bool(re.search(r"onNewIntent\(", text)),
+                            "http-strings:", text.count('"http'))
+          print("=== END ===")
+          PY
+
+      - name: Ask which player to use
         env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          ASK_PLAYER: 'true'
         run: |
-          TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
-
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            if [ -z "$KEYSTORE_PASSWORD" ] || [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
-              echo "::error::Add all four signing secrets, or none of them"; exit 1
-            fi
-            echo "$KEYSTORE_BASE64" | base64 -d > build-key.jks
-          else
-            export KEYSTORE_PASSWORD=android KEY_PASSWORD=android KEY_ALIAS=github-build
-            keytool -genkeypair -keystore build-key.jks -storepass android -keypass android \
-              -alias github-build -keyalg RSA -keysize 2048 -validity 10000 \
-              -dname "CN=GitHub APK Builder"
+          if [ "$ASK_PLAYER" != "true" ]; then
+            echo "::notice::Player chooser disabled"; exit 0
           fi
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
 
-          "$TOOLS/zipalign" -f -p 4 dist/unsigned.apk dist/aligned.apk
-          "$TOOLS/apksigner" sign --ks build-key.jks \
-            --ks-pass env:KEYSTORE_PASSWORD --ks-key-alias "$KEY_ALIAS" \
-            --key-pass env:KEY_PASSWORD --out dist/rebuilt.apk dist/aligned.apk
-          "$TOOLS/apksigner" verify --verbose dist/rebuilt.apk
+          A = "{http://schemas.android.com/apk/res/android}"
+          ET.register_namespace("android", A[1:-1])
+          root = ET.parse("decoded/AndroidManifest.xml").getroot()
+          package = root.get("package") or ""
 
-      - uses: actions/upload-artifact@v6
-        with:
-          name: rebuilt-apk
-          path: dist/rebuilt.apk
-          if-no-files-found: error
-          retention-days: 14
+          def dotted(name):
+              if name.startswith("."):
+                  return package + name
+              if "." not in name:
+                  return package + "." + name
+              return name
+
+          # Pick the playback screen: names and VIEW filters, skip the launcher
+          cands = []
+          for act in root.iter("activity"):
+              name = act.get(A + "name")
+              if not name:
+                  continue
+              low = name.lower()
+              score = 0
+              for key in ("player", "play", "video", "watch", "ostora"):
+                  if key in low:
+                      score += 2
+              for flt in act.findall("intent-filter"):
+                  for a in flt.findall("action"):
+                      if (a.get(A + "name") or "") == "android.intent.action.VIEW":
+                          score += 3
+                  for d in flt.findall("data"):
+                      if (d.get(A + "mimeType") or "").startswith("video"):
+                          score += 2
+                      if (d.get(A + "scheme") or "") in ("http", "https", "rtsp"):
+                          score += 1
+              if any((c.get(A + "name") or "").endswith(".LAUNCHER")
+                     for c in act.iter("category")):
+                  score -= 3
+              cands.append((score, dotted(name)))
+
+          cands.sort(key=lambda c: -c[0])
+          roots = sorted(pathlib.Path("decoded").glob("smali*"))
+
+          def find_file(cls):
+              rel = cls.replace(".", "/") + ".smali"
+              for r in roots:
+                  p = r / rel
+                  if p.is_file():
+                      return p
+              return None
+
+          target = None
+          for score, cls in cands:
+              if score <= 0:
+                  continue
+              f = find_file(cls)
+              if f:
+                  target = (cls, f)
+                  break
+
+          if not target:
+              print("::warning::Player screen was not found, chooser skipped")
+              sys.exit(0)
+
+          cls, path = target
+          pkg = cls.rsplit(".", 1)[0].replace(".", "/")
+          helper = "L" + pkg + "/PlayerAsk;"
+
+          if path.with_name("PlayerAsk.smali").is_file():
+              print("Chooser already present")
+              sys.exit(0)
+
+          text = path.read_text(encoding="utf-8")
+          call = "    invoke-static {p0}, " + helper + "->ask(Landroid/app/Activity;)V\n"
+          patched = 0
+
+          def inject(signature, before=""):
+              global text, patched
+              m = re.search(r"\.method [^\n]*\b" + signature + r"\n", text)
+              if not m:
+                  return
+              start = m.end()
+              sup = re.compile(r"^[ \t]*invoke-super[^\n]*\n", re.M).search(text, start)
+              pos = sup.end() if sup and sup.start() - start < 400 else start
+              text = text[:pos] + before + call + text[pos:]
+              patched += 1
+
+          inject(r"onCreate\(Landroid/os/Bundle;\)V")
+          inject(r"onNewIntent\(Landroid/content/Intent;\)V",
+                 "    invoke-virtual {p0, p1}, Landroid/app/Activity;->setIntent(Landroid/content/Intent;)V\n")
+
+          if patched == 0:
+              sup = re.search(r"^\.super (L[^;]+;)", text, re.M)
+              if not sup:
+                  print("::warning::No entry point found, chooser skipped")
+                  sys.exit(0)
+              method = (
+                  ".method protected onCreate(Landroid/os/Bundle;)V\n"
+                  "    .locals 0\n"
+                  "    invoke-super {p0, p1}, " + sup.group(1) + "->onCreate(Landroid/os/Bundle;)V\n"
+                  + call +
+                  "    return-void\n"
+                  ".end method\n\n"
+              )
+              text = text[:sup.end() + 1] + "\n" + method + text[sup.end() + 1:]
+              patched = 1
+
+          path.write_text(text, encoding="utf-8")
+
+          helper_src = '''.class public final L__PKG__/PlayerAsk;
+          .super Ljava/lang/Object;
+
+          .method public constructor <init>()V
+              .locals 0
+
+              invoke-direct {p0}, Ljava/lang/Object;-><init>()V
+
+              return-void
+          .end method
+
+          .method private static findUrl(Landroid/app/Activity;)Ljava/lang/String;
+              .locals 6
+
+              invoke-virtual {p0}, Landroid/app/Activity;->getIntent()Landroid/content/Intent;
+              move-result-object v0
+
+              if-nez v0, :null
+
+              invoke-virtual {v0}, Landroid/content/Intent;->getDataString()Ljava/lang/String;
+              move-result-object v1
+
+              if-eqz v1, :scan
+              invoke-virtual {v1}, Ljava/lang/String;->length()I
+              move-result v2
+              if-nez v2, :ret
+
+              :scan
+              invoke-virtual {v0}, Landroid/content/Intent;->getExtras()Landroid/os/Bundle;
+              move-result-object v2
+
+              if-nez v2, :null
+
+              invoke-virtual {v2}, Landroid/os/Bundle;->keySet()Ljava/util/Set;
+              move-result-object v3
+              invoke-interface {v3}, Ljava/util/Set;->iterator()Ljava/util/Iterator;
+              move-result-object v3
+
+              :loop
+              invoke-interface {v3}, Ljava/util/Iterator;->hasNext()Z
+              move-result v4
+              if-eqz v4, :null
+
+              invoke-interface {v3}, Ljava/util/Iterator;->next()Ljava/lang/Object;
+              move-result-object v4
+              check-cast v4, Ljava/lang/String;
+              invoke-virtual {v2, v4}, Landroid/os/Bundle;->get(Ljava/lang/String;)Ljava/lang/Object;
+              move-result-object v4
+
+              instance-of v5, v4, Ljava/lang/String;
+              if-eqz v5, :loop
+
+              check-cast v4, Ljava/lang/S
